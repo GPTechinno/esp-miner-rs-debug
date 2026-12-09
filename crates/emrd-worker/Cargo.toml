@@ -1,0 +1,21 @@
+[package]
+name = "emrd-worker"
+description = "The debug reports of esp-miner-rs as a Cloudflare Worker: their upload, and their public pages and JSON, kept by one Durable Object"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+emrd-core.workspace = true
+worker = "0.9"
+# the version of the wasm-bindgen-cli in the flake's shell, which worker-build runs
+wasm-bindgen = "=0.2.130"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

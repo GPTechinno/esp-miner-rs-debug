@@ -1,0 +1,28 @@
+# The Cloudflare Worker: `wrangler deploy` builds it (worker-build) and deploys it; `wrangler dev`
+# runs it here.
+name = "esp-miner-rs-debug"
+main = "crates/emrd-worker/build/index.js"
+compatibility_date = "2026-11-01"
+workers_dev = true
+
+[build]
+command = "cd crates/emrd-worker && worker-build --release"
+
+# one Durable Object, `all`, keeps the reports in its SQLite database
+[durable_objects]
+bindings = [{ name = "REPORTS", class_name = "Reports" }]
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["Reports"]
+
+# each address's uploads; the address is the limiter's key and is kept nowhere
+[[ratelimits]]
+name = "UPLOADS"
+namespace_id = "1002"
+simple = { limit = 10, period = 60 }
+
+# No logs: Workers Logs would keep each request's details, the sender's address among them, and
+# the reports are anonymous.
+[observability]
+enabled = false

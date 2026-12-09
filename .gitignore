@@ -1,0 +1,5 @@
+/target
+/crates/emrd-worker/build
+/.wrangler
+/node_modules
+/result
