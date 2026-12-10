@@ -89,7 +89,7 @@ pub struct Tx {
 }
 
 /// Checks `s` is printable ASCII of `min` to `max` bytes.
-fn text(name: &str, s: &str, min: usize, max: usize) -> Result<(), String> {
+pub(crate) fn text(name: &str, s: &str, min: usize, max: usize) -> Result<(), String> {
     if s.len() < min || s.len() > max {
         return Err(format!("{name} must be {min} to {max} characters"));
     }
@@ -100,7 +100,7 @@ fn text(name: &str, s: &str, min: usize, max: usize) -> Result<(), String> {
 }
 
 /// Checks `s` is hex of whole bytes, at most `max` of them, and lowers its case.
-fn hex(name: &str, s: &mut str, max: usize) -> Result<(), String> {
+pub(crate) fn hex(name: &str, s: &mut str, max: usize) -> Result<(), String> {
     if !s.len().is_multiple_of(2) || s.len() > 2 * max || !s.bytes().all(|b| b.is_ascii_hexdigit())
     {
         return Err(format!("{name} must be hex of at most {max} bytes"));
@@ -110,14 +110,18 @@ fn hex(name: &str, s: &mut str, max: usize) -> Result<(), String> {
 }
 
 /// Checks `v` is a number from `min` to `max`.
-fn real(name: &str, v: f64, min: f64, max: f64) -> Result<(), String> {
+pub(crate) fn real(name: &str, v: f64, min: f64, max: f64) -> Result<(), String> {
     if !v.is_finite() || v < min || v > max {
         return Err(format!("{name} must be from {min} to {max}"));
     }
     Ok(())
 }
 
-fn most<T: PartialOrd + core::fmt::Display>(name: &str, v: T, max: T) -> Result<(), String> {
+pub(crate) fn most<T: PartialOrd + core::fmt::Display>(
+    name: &str,
+    v: T,
+    max: T,
+) -> Result<(), String> {
     if v > max {
         return Err(format!("{name} must be at most {max}"));
     }

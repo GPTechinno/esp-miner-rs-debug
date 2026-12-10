@@ -6,6 +6,7 @@ use crate::date::utc;
 use crate::frame::{self, Frame};
 use crate::registers::Scan;
 use crate::report::{Report, Summary};
+use crate::v2::{Activity, CoreRead, CoreScan};
 
 /// Reports a page of the list shows.
 pub const PAGE: usize = 100;
@@ -32,7 +33,8 @@ tr:hover td{background:rgba(255,255,255,.03)}\
 .volatile{color:#eab308}.changed{color:#22c55e}.bad{color:#ef4444}\
 .legend{margin-bottom:.75rem}.legend span{margin-right:1.5rem}\
 .paging{display:flex;gap:1.5rem;margin-top:1rem}\
-details summary{cursor:pointer;margin-bottom:.75rem}";
+details summary{cursor:pointer;margin-bottom:.75rem}\
+table.grid td{padding:.2rem .35rem;text-align:right;min-width:2.6rem}";
 
 /// `s` escaped for HTML text and attributes.
 pub fn esc(s: &str) -> String {
@@ -257,6 +259,7 @@ fn spaced(hex: &str) -> String {
 fn version_text(report: &Report) -> &'static str {
     match report {
         Report::V1(_) => "the ASIC register dump",
+        Report::V2(_) => "the register dump, the cores' activity and their registers",
     }
 }
 
@@ -346,7 +349,288 @@ pub fn report(id: u64, received: u64, report: &Report) -> String {
         );
     }
     b.push_str("</table></details></div>");
+    if let Some(activity) = report.activity() {
+        activity_cards(&mut b, activity);
+    }
+    if let Some(cores) = report.cores() {
+        core_cards(&mut b, cores, &dump.asic_model);
+    }
     page(&format!("Report {id}"), &b)
+}
+
+/// Hashes behind a count of a hash counter, or a nonce at difficulty 1.
+const HASHES_PER_COUNT: f64 = 4_294_967_296.0;
+
+/// GH/s of `counts` in `ms`.
+fn ghs(counts: f64, ms: u64) -> String {
+    if ms == 0 {
+        return "&mdash;".into();
+    }
+    format!(
+        "{:.1}",
+        counts * HASHES_PER_COUNT / (ms as f64 / 1000.0) / 1e9
+    )
+}
+
+/// The cores' activity: the window, each chip's rates by its nonces and by its counters, and its
+/// cores' nonces.
+fn activity_cards(b: &mut String, a: &Activity) {
+    let _ = write!(
+        b,
+        "<div class='card'><h3>Cores' activity</h3><p class='muted'>The chips mined fixed jobs at \
+         difficulty 1: every nonce counted by chip, by core (nonce bits 31:25) and by small core.</p>\
+         <table class='kv'><tr><th>Status</th><td>{}</td></tr>\
+         <tr><th>Duration</th><td>{:.1} s</td></tr>\
+         <tr><th>Frequency</th><td>{} MHz</td></tr>\
+         <tr><th>Difficulty</th><td>{}</td></tr>\
+         <tr><th>Version mask</th><td class='mono'>{}</td></tr>\
+         <tr><th>Jobs sent</th><td>{}</td></tr>\
+         <tr><th>Nonces</th><td>{} valid, {} invalid</td></tr>\
+         <tr><th>Other answers</th><td>{} of jobs no longer known, {} not nonces</td></tr></table></div>",
+        esc(&a.status),
+        a.duration as f64 / 1000.0,
+        a.frequency,
+        a.difficulty,
+        esc(&a.version_mask),
+        a.jobs,
+        a.valid,
+        a.invalid,
+        a.unknown_job,
+        a.other_responses
+    );
+    let (first, last) = (a.readings.first(), a.readings.last());
+    let elapsed = match (first, last) {
+        (Some(f), Some(l)) => l.time.saturating_sub(f.time),
+        _ => 0,
+    };
+    b.push_str(
+        "<div class='card'><h3>Rates</h3><table><tr><th>Chip</th><th>Nonces</th><th>GH/s by nonces</th>\
+         <th>GH/s by counter</th><th>Hash domains (GH/s)</th><th>Nonce errors</th>\
+         <th>Core numbers seen</th><th>Small cores seen</th></tr>",
+    );
+    let small = usize::from(a.small_cores);
+    for chip in 0..=usize::from(a.chips) {
+        let valid: u32 = (0..128).map(|c| a.core_count(true, chip, c)).sum();
+        let invalid: u32 = (0..128).map(|c| a.core_count(false, chip, c)).sum();
+        if chip == usize::from(a.chips) && valid + invalid == 0 {
+            break;
+        }
+        let name = if chip == usize::from(a.chips) {
+            "no known chip".into()
+        } else {
+            format!("{}", chip + 1)
+        };
+        let counters =
+            |reading: Option<&crate::v2::Reading>| reading.and_then(|r| r.chips.get(chip)).cloned();
+        let (start, end) = (counters(first), counters(last));
+        let total = match (
+            start.as_ref().and_then(|s| s.total),
+            end.as_ref().and_then(|e| e.total),
+        ) {
+            (Some(s), Some(e)) if elapsed > 0 => ghs(f64::from(e.wrapping_sub(s)), elapsed),
+            _ => "&mdash;".into(),
+        };
+        let domains = match (
+            start.as_ref().and_then(|s| s.domains.clone()),
+            end.as_ref().and_then(|e| e.domains.clone()),
+        ) {
+            (Some(s), Some(e)) if elapsed > 0 => s
+                .iter()
+                .zip(&e)
+                .map(|(s, e)| ghs(f64::from(e.wrapping_sub(*s)), elapsed))
+                .collect::<Vec<_>>()
+                .join(", "),
+            _ => "&mdash;".into(),
+        };
+        let errors = match (start.and_then(|s| s.errors), end.and_then(|e| e.errors)) {
+            (Some(s), Some(e)) => format!("{}", e.wrapping_sub(s)),
+            _ => "&mdash;".into(),
+        };
+        let cores_seen = (0..128)
+            .filter(|&c| a.core_count(true, chip, c) > 0)
+            .count();
+        let small_seen = (0..128)
+            .flat_map(|c| (0..small).map(move |s| (c, s)))
+            .filter(|&(c, s)| a.count(true, chip, c, s) > 0)
+            .count();
+        let _ = write!(
+            b,
+            "<tr><td>{name}</td><td>{valid} <span class='muted'>+ {invalid} invalid</span></td>\
+             <td>{}</td><td>{total}</td><td>{domains}</td><td>{errors}</td><td>{cores_seen} / 128</td>\
+             <td>{small_seen} / {}</td></tr>",
+            ghs(f64::from(valid) * f64::from(a.difficulty), a.duration),
+            128 * small
+        );
+    }
+    b.push_str("</table></div>");
+    for chip in 0..usize::from(a.chips) {
+        core_grid(b, a, chip);
+    }
+    let _ = write!(
+        b,
+        "<div class='card'><details><summary>The first {} bytes the chain sent</summary>\
+         <p class='v' style='white-space:normal;word-break:break-all'>{}</p></details></div>",
+        a.rx.len() / 2,
+        spaced(&a.rx)
+    );
+}
+
+/// A chip's valid nonces by core number, 16 a row, shaded by their count.
+fn core_grid(b: &mut String, a: &Activity, chip: usize) {
+    let counts: Vec<u32> = (0..128).map(|c| a.core_count(true, chip, c)).collect();
+    let invalid: Vec<u32> = (0..128).map(|c| a.core_count(false, chip, c)).collect();
+    let most = counts.iter().copied().max().unwrap_or(0).max(1);
+    let _ = write!(
+        b,
+        "<div class='card'><h3>Chip {}: valid nonces by core number</h3><p class='muted'>Core numbers \
+         0x00 to 0x7F, 16 a row; a red number counts invalid nonces.</p><table class='grid'><tr><th></th>",
+        chip + 1
+    );
+    for column in 0..16 {
+        let _ = write!(b, "<th>+{column:x}</th>");
+    }
+    b.push_str("</tr>");
+    for row in 0..8 {
+        let _ = write!(b, "<tr><th class='mono'>0x{:02x}</th>", row * 16);
+        for column in 0..16 {
+            let core = row * 16 + column;
+            let alpha = f64::from(counts[core]) / f64::from(most) * 0.6;
+            let _ = write!(
+                b,
+                "<td style='background:rgba(34,197,94,{alpha:.2})' title='core 0x{core:02x}'>{}",
+                counts[core]
+            );
+            if invalid[core] > 0 {
+                let _ = write!(b, " <span class='bad'>{}</span>", invalid[core]);
+            }
+            b.push_str("</td>");
+        }
+        b.push_str("</tr>");
+    }
+    b.push_str("</table></div>");
+}
+
+/// The names of the core registers of the BM1368 and later.
+fn core_register_name(model: &str, reg: u8) -> &'static str {
+    if !["BM1368", "BM1370", "BM1372", "BM1373"].contains(&model) {
+        return "";
+    }
+    match reg {
+        0 => "CLOCK_DELAY_CTRL",
+        1 => "CORE_FRONT_ERROR",
+        2 => "CORE_EN",
+        3 => "HASH_CLOCK_CTRL",
+        4 => "HASH_CLOCK_COUNTER",
+        5 => "TIMING_BORROW_MONITOR_CTRL",
+        6 => "PG_MONT",
+        8 => "AUTO_CLK_EN",
+        9 => "JOB_VALID_CNT",
+        10 => "GOLD_TICKET_CNT",
+        11 => "CLOCK_SELECT_CTRL",
+        12 => "FAKE_NONCE_DATA",
+        13 => "NONCE_BIN_OVERFLOW_CONTROL",
+        14 => "CORE_MID_ERROR",
+        15 => "PROCESS_MONITOR_CTRL",
+        16 => "PROCESS_MONITOR_DATA",
+        22 => "OCV_PULSE_WIDTH",
+        23 => "OCV_SEL",
+        _ => "",
+    }
+}
+
+/// An answer in hex: its frames' values by chip when it is made of frames, else its bytes.
+fn answer_text(hex: &str) -> String {
+    if hex.is_empty() {
+        return "<span class='muted'>&mdash;</span>".into();
+    }
+    let bytes = frame::bytes(hex);
+    match frame::frame_length(&bytes).and_then(|l| frame::frames(&bytes, l)) {
+        Some(frames) => frames
+            .iter()
+            .map(|f| {
+                let class = if f.crc { "" } else { " class='bad'" };
+                format!(
+                    "<span{class}>@0x{:02x} r0x{:02x} {:08x}</span>",
+                    f.chip, f.register, f.value
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("<br>"),
+        None => format!(
+            "{} <span class='muted'>({} bytes)</span>",
+            spaced(hex),
+            bytes.len()
+        ),
+    }
+}
+
+fn read_row(b: &mut String, read: &CoreRead, model: &str) {
+    let core = read.core.map_or("all".to_string(), |c| format!("{c}"));
+    let measure = read.measure.map_or("".to_string(), |m| {
+        format!("{} = 0x{:02x}, then 0x{:02x}", m.reg, m.value, m.undo)
+    });
+    let _ = write!(
+        b,
+        "<tr><td>{} <span class='muted'>{}</span></td><td class='mono'>0x{:02x}</td><td>{core}</td>\
+         <td>{measure}</td><td class='v'>{}{}</td><td class='v'>{}</td></tr>",
+        read.reg,
+        core_register_name(model, read.reg),
+        read.data,
+        answer_text(&read.rx),
+        if read.rx_dropped > 0 {
+            format!(
+                " <span class='bad'>+{} bytes dropped</span>",
+                read.rx_dropped
+            )
+        } else {
+            String::new()
+        },
+        answer_text(&read.latched)
+    );
+}
+
+/// The core register reads: on all the cores, then on each core.
+fn core_cards(b: &mut String, c: &CoreScan, model: &str) {
+    let word = |w: &Option<String>| w.as_deref().map_or("&mdash;".to_string(), esc);
+    let _ = write!(
+        b,
+        "<div class='card'><h3>Core registers</h3><p class='muted'>Each read goes to \
+         CORE_REGISTER_CONTROL (0x3C); the chain's answer, then its answer to a read of CORE_RESPONSE \
+         (0x40), which holds a core and the value it last returned.</p><table class='kv'>\
+         <tr><th>Status</th><td>{}</td></tr><tr><th>Baud</th><td>{}</td></tr>\
+         <tr><th>Frequency</th><td>{} MHz</td></tr>\
+         <tr><th>MISC_CONTROL</th><td class='mono'>{} &rarr; {}</td></tr>\
+         <tr><th>Ticket mask</th><td class='mono'>{}</td></tr>\
+         <tr><th>CORE_RESPONSE before</th><td class='v'>{}</td></tr>\
+         <tr><th>Reads</th><td>{} kept, {} dropped</td></tr></table></div>",
+        esc(&c.status),
+        c.baud,
+        c.frequency,
+        word(&c.misc_control),
+        word(&c.misc_control_written),
+        word(&c.ticket_mask),
+        answer_text(&c.response_before),
+        c.reads.len(),
+        c.dropped
+    );
+    let head = "<table><tr><th>Register</th><th>Value field</th><th>Core</th><th>Measure</th>\
+                <th>Chain's answer</th><th>CORE_RESPONSE after</th></tr>";
+    let _ = write!(b, "<div class='card'><h3>On all the cores</h3>{head}");
+    for read in c.reads.iter().filter(|r| r.core.is_none()) {
+        read_row(b, read, model);
+    }
+    b.push_str("</table></div>");
+    let each = c.reads.iter().filter(|r| r.core.is_some()).count();
+    if each > 0 {
+        let _ = write!(
+            b,
+            "<div class='card'><details><summary>{each} read(s) of one core</summary>{head}"
+        );
+        for read in c.reads.iter().filter(|r| r.core.is_some()) {
+            read_row(b, read, model);
+        }
+        b.push_str("</table></details></div>");
+    }
 }
 
 #[cfg(test)]
@@ -380,8 +664,29 @@ mod tests {
     }
 
     #[test]
+    fn a_version_2_report_shows_its_activity_and_core_registers() {
+        let body = crate::v2::tests::sample_v2().replace("\"BM1366\"", "\"BM1370\"");
+        let report = Report::parse(body.as_bytes()).unwrap();
+        let html = report_page(&report);
+        assert!(html.contains("Cores' activity"));
+        // core 5 of chip 1 found 3 nonces
+        assert!(html.contains("title='core 0x05'>3"));
+        // 3 nonces in 60 s, and 14990 counts in 60.01 s
+        assert!(html.contains("<td>0.2</td><td>1072.8</td>"), "{html}");
+        assert!(html.contains("HASH_CLOCK_COUNTER"));
+        assert!(html.contains("@0x00 r0x40 00004800"));
+        assert!(html.contains("1 read(s) of one core"));
+    }
+
+    fn report_page(report: &Report) -> String {
+        super::report(9, 1_796_000_000, report)
+    }
+
+    #[test]
     fn a_report_shows_its_registers() {
-        let Report::V1(mut v1) = Report::parse(sample().as_bytes()).unwrap();
+        let Report::V1(mut v1) = Report::parse(sample().as_bytes()).unwrap() else {
+            panic!("a version 1 report");
+        };
         // a second reset pass where register 0x10 changed by itself
         let mut again = v1.registers.scans[0].clone();
         again.pass = 1;

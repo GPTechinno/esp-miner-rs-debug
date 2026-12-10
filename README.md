@@ -9,8 +9,14 @@ engineering of the BM13xx ASICs.
 Reports are versioned. **Version 1** holds the **ASIC register dump**: the miner hard resets its
 chips, reads every register address (0x00 to 0xFF) of every chip twice, brings the chain up as
 when it mines (recording the frames it sends), and reads every register twice again. The dump's
-format is the one ESP-Miner's register dump mode writes (format 1). Later versions add sections
-next to it (version 2: a dump of the chips' core registers).
+format is the one ESP-Miner's register dump mode writes (format 1). **Version 2** adds two sections
+next to it, `null` when the chain did not come up: `activity`, a minute of fixed jobs with the
+chips at difficulty 1, every nonce counted by chip, core (nonce bits 31:25) and small core, valid or
+not, with the chips' hash counters read before and after and the first bytes the chain sent; and
+`cores`, the core registers read through `CORE_REGISTER_CONTROL` (`0x3C`), on all the cores at
+once and then a few on each core, each read followed by a read of `CORE_RESPONSE` (`0x40`). A
+report's page shows each chip's rate by its nonces and by its counters, its nonces by core number,
+and every core register read with the frames answered.
 
 ## Anonymity
 
