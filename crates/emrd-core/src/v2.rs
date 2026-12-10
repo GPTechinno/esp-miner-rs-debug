@@ -184,12 +184,16 @@ pub struct CoreRead {
     pub latched: String,
 }
 
+/// The write to a core register before a read (the start of a measurement, or a test value), and
+/// the value written after it: to every core, or to `core` alone (from version 3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Measure {
     pub reg: u8,
     pub value: u8,
     pub undo: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub core: Option<u16>,
 }
 
 fn word(name: &str, value: &mut Option<String>) -> Result<(), String> {
@@ -219,6 +223,9 @@ impl CoreScan {
             }
             if let Some(measure) = &read.measure {
                 most("a measure's register", measure.reg, 31)?;
+                if let Some(core) = measure.core {
+                    most("a measure's core", core, 511)?;
+                }
             }
             hex("a read's rx", &mut read.rx, MAX_CORE_RX)?;
             most("rxDropped", read.rx_dropped, 1_000_000)?;

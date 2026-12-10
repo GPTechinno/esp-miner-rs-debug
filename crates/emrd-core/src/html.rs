@@ -260,6 +260,9 @@ fn version_text(report: &Report) -> &'static str {
     match report {
         Report::V1(_) => "the ASIC register dump",
         Report::V2(_) => "the register dump, the cores' activity and their registers",
+        Report::V3(_) => {
+            "the register dump, the cores' activity and their registers, after the mining and at reset"
+        }
     }
 }
 
@@ -353,7 +356,15 @@ pub fn report(id: u64, received: u64, report: &Report) -> String {
         activity_cards(&mut b, activity);
     }
     if let Some(cores) = report.cores() {
-        core_cards(&mut b, cores, &dump.asic_model);
+        core_cards(&mut b, cores, &dump.asic_model, "Core registers");
+    }
+    if let Some(cores) = report.cores_reset() {
+        core_cards(
+            &mut b,
+            cores,
+            &dump.asic_model,
+            "Core registers after the hard reset",
+        );
     }
     page(&format!("Report {id}"), &b)
 }
@@ -567,7 +578,8 @@ fn answer_text(hex: &str) -> String {
 fn read_row(b: &mut String, read: &CoreRead, model: &str) {
     let core = read.core.map_or("all".to_string(), |c| format!("{c}"));
     let measure = read.measure.map_or("".to_string(), |m| {
-        format!("{} = 0x{:02x}, then 0x{:02x}", m.reg, m.value, m.undo)
+        let on = m.core.map_or(String::new(), |c| format!(" on core {c}"));
+        format!("{} = 0x{:02x}{on}, then 0x{:02x}", m.reg, m.value, m.undo)
     });
     let _ = write!(
         b,
@@ -590,11 +602,11 @@ fn read_row(b: &mut String, read: &CoreRead, model: &str) {
 }
 
 /// The core register reads: on all the cores, then on each core.
-fn core_cards(b: &mut String, c: &CoreScan, model: &str) {
+fn core_cards(b: &mut String, c: &CoreScan, model: &str, title: &str) {
     let word = |w: &Option<String>| w.as_deref().map_or("&mdash;".to_string(), esc);
     let _ = write!(
         b,
-        "<div class='card'><h3>Core registers</h3><p class='muted'>Each read goes to \
+        "<div class='card'><h3>{title}</h3><p class='muted'>Each read goes to \
          CORE_REGISTER_CONTROL (0x3C); the chain's answer, then its answer to a read of CORE_RESPONSE \
          (0x40), which holds a core and the value it last returned.</p><table class='kv'>\
          <tr><th>Status</th><td>{}</td></tr><tr><th>Baud</th><td>{}</td></tr>\
@@ -615,7 +627,10 @@ fn core_cards(b: &mut String, c: &CoreScan, model: &str) {
     );
     let head = "<table><tr><th>Register</th><th>Value field</th><th>Core</th><th>Measure</th>\
                 <th>Chain's answer</th><th>CORE_RESPONSE after</th></tr>";
-    let _ = write!(b, "<div class='card'><h3>On all the cores</h3>{head}");
+    let _ = write!(
+        b,
+        "<div class='card'><h3>{title}: on all the cores</h3>{head}"
+    );
     for read in c.reads.iter().filter(|r| r.core.is_none()) {
         read_row(b, read, model);
     }

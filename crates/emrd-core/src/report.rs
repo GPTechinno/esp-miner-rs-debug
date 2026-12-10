@@ -1,6 +1,7 @@
 //! A report: an envelope that names its version, `{"version": 1, …}`, and the sections that
 //! version holds. Version 1 holds `registers`, the ASIC register dump; version 2 adds `activity`
-//! and `cores` next to it (`null` when the chain did not come up). A version this server does not
+//! and `cores` next to it (`null` when the chain did not come up); version 3 adds `coresReset`, the
+//! core registers read right after the hard reset (`null` when they could not be read). A version this server does not
 //! know is refused, and so is a key that its version does not name, at every level.
 
 use serde::{Deserialize, Serialize};
@@ -11,7 +12,7 @@ use crate::v2::{Activity, CoreScan};
 /// The largest body taken.
 pub const MAX_BODY: usize = 1 << 20;
 /// The versions this server takes.
-pub const VERSIONS: [u32; 2] = [1, 2];
+pub const VERSIONS: [u32; 3] = [1, 2, 3];
 
 /// A report of version 1: the ASIC register dump.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -34,11 +35,26 @@ pub struct V2 {
     pub cores: Option<CoreScan>,
 }
 
+/// A report of version 3: version 2's sections and the core registers right after the hard
+/// reset.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct V3 {
+    /// 3.
+    pub version: u32,
+    pub registers: RegisterDump,
+    pub activity: Option<Activity>,
+    pub cores: Option<CoreScan>,
+    #[serde(rename = "coresReset")]
+    pub cores_reset: Option<CoreScan>,
+}
+
 /// A report, by its version.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Report {
     V1(Box<V1>),
     V2(Box<V2>),
+    V3(Box<V3>),
 }
 
 /// What tells a report's version, before its version's fields are read.
@@ -94,6 +110,21 @@ impl Report {
                 }
                 Ok(Report::V2(Box::new(report)))
             }
+            Some(3) => {
+                let mut report: V3 = serde_json::from_slice(body)
+                    .map_err(|e| format!("not a version 3 report: {e}"))?;
+                report.registers.check()?;
+                if let Some(activity) = report.activity.as_mut() {
+                    activity.check()?;
+                }
+                for cores in [report.cores.as_mut(), report.cores_reset.as_mut()]
+                    .into_iter()
+                    .flatten()
+                {
+                    cores.check()?;
+                }
+                Ok(Report::V3(Box::new(report)))
+            }
             Some(v) => Err(format!(
                 "version {v} is not known here: this server takes version {}",
                 VERSIONS.map(|v| v.to_string()).join(", ")
@@ -105,6 +136,7 @@ impl Report {
         match self {
             Report::V1(r) => r.version,
             Report::V2(r) => r.version,
+            Report::V3(r) => r.version,
         }
     }
 
@@ -113,6 +145,7 @@ impl Report {
         match self {
             Report::V1(r) => &r.registers,
             Report::V2(r) => &r.registers,
+            Report::V3(r) => &r.registers,
         }
     }
 
@@ -121,14 +154,24 @@ impl Report {
         match self {
             Report::V1(_) => None,
             Report::V2(r) => r.activity.as_ref(),
+            Report::V3(r) => r.activity.as_ref(),
         }
     }
 
-    /// The core register reads, from version 2.
+    /// The core register reads once the chips have mined, from version 2.
     pub fn cores(&self) -> Option<&CoreScan> {
         match self {
             Report::V1(_) => None,
             Report::V2(r) => r.cores.as_ref(),
+            Report::V3(r) => r.cores.as_ref(),
+        }
+    }
+
+    /// The core register reads right after the hard reset, from version 3.
+    pub fn cores_reset(&self) -> Option<&CoreScan> {
+        match self {
+            Report::V1(_) | Report::V2(_) => None,
+            Report::V3(r) => r.cores_reset.as_ref(),
         }
     }
 
@@ -137,6 +180,7 @@ impl Report {
         match self {
             Report::V1(r) => serde_json::to_string(r),
             Report::V2(r) => serde_json::to_string(r),
+            Report::V3(r) => serde_json::to_string(r),
         }
         .expect("a report serializes")
     }
@@ -232,11 +276,50 @@ mod tests {
         assert!(Report::parse(body.as_bytes()).is_err());
     }
 
+    /// [`sample_v2`] as a version 3 report, its reads at reset those of `cores` or `null`.
+    fn sample_v3(reset: bool) -> String {
+        let mut v: serde_json::Value = serde_json::from_str(&sample_v2()).unwrap();
+        v["version"] = 3.into();
+        v["coresReset"] = if reset {
+            v["cores"].clone()
+        } else {
+            serde_json::Value::Null
+        };
+        v.to_string()
+    }
+
+    #[test]
+    fn a_version_3_report_holds_the_reads_at_reset() {
+        let report = Report::parse(sample_v3(true).as_bytes()).unwrap();
+        assert_eq!(report.version(), 3);
+        assert_eq!(report.cores_reset().unwrap().reads.len(), 2);
+        assert_eq!(report.cores().unwrap().reads.len(), 2);
+        assert_eq!(Report::parse(report.to_json().as_bytes()).unwrap(), report);
+        let report = Report::parse(sample_v3(false).as_bytes()).unwrap();
+        assert!(report.cores_reset().is_none());
+        // a write to one core
+        let mut v: serde_json::Value = serde_json::from_str(&sample_v3(true)).unwrap();
+        v["cores"]["reads"][1]["measure"] =
+            serde_json::json!({"reg": 12, "value": 90, "undo": 0, "core": 5});
+        let report = Report::parse(v.to_string().as_bytes()).unwrap();
+        assert_eq!(
+            report.cores().unwrap().reads[1].measure.unwrap().core,
+            Some(5)
+        );
+        assert!(report.to_json().contains("\"core\":5}"));
+        // checked as the other reads are
+        let body = sample_v3(true).replacen("\"reg\":4,", "\"reg\":40,", 2);
+        assert!(Report::parse(body.as_bytes()).is_err());
+        // version 2 has no such section
+        let body = sample_v3(true).replacen("\"version\":3", "\"version\":2", 1);
+        assert!(Report::parse(body.as_bytes()).is_err());
+    }
+
     #[test]
     fn an_unknown_version_is_refused() {
-        let body = sample().replacen("{\"version\":1,", "{\"version\":3,", 1);
+        let body = sample().replacen("{\"version\":1,", "{\"version\":4,", 1);
         let e = Report::parse(body.as_bytes()).unwrap_err();
-        assert!(e.contains("version 3 is not known"), "{e}");
+        assert!(e.contains("version 4 is not known"), "{e}");
         let body = sample().replacen("{\"version\":1,", "{\"version\":0,", 1);
         assert!(Report::parse(body.as_bytes()).is_err());
     }

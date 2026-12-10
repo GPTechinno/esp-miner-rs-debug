@@ -5,7 +5,7 @@
 //! ESP-Miner's format 1), every register address of the chips read after a hard reset and again
 //! once the chain is brought up, with the frames sent to bring it up; later versions add sections
 //! next to it: version 2 the cores' activity during a minute of fixed jobs and the core registers
-//! ([`v2`]). A report is checked field by field and kept in its normal form only
+//! ([`v2`]), version 3 the core registers right after the hard reset too. A report is checked field by field and kept in its normal form only
 //! ([`Report::parse`]), so that nothing but what its version names is ever stored: no address,
 //! name, network or pool of the sender.
 
@@ -17,4 +17,4 @@ pub mod report;
 pub mod v2;
 
 pub use registers::{RegisterDump, Scan, Tx};
-pub use report::{MAX_BODY, Report, Summary, V1, V2, VERSIONS};
+pub use report::{MAX_BODY, Report, Summary, V1, V2, V3, VERSIONS};

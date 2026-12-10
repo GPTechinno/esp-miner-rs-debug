@@ -16,7 +16,7 @@ not, with the chips' hash counters read before and after and the first bytes the
 `cores`, the core registers read through `CORE_REGISTER_CONTROL` (`0x3C`), on all the cores at
 once and then a few on each core, each read followed by a read of `CORE_RESPONSE` (`0x40`). A
 report's page shows each chip's rate by its nonces and by its counters, its nonces by core number,
-and every core register read with the frames answered.
+and every core register read with the frames answered. **Version 3** adds `coresReset`: the same reads on all the cores right after the hard reset, before the init writes any core register (`null` when they could not be read).
 
 ## Anonymity
 
