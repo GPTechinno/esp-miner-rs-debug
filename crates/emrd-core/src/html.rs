@@ -7,6 +7,7 @@ use crate::frame::{self, Frame};
 use crate::registers::Scan;
 use crate::report::{Report, Summary};
 use crate::v2::{Activity, CoreRead, CoreScan};
+use crate::v4::{self, Measurement, NonceProbe, Phase};
 
 /// Reports a page of the list shows.
 pub const PAGE: usize = 100;
@@ -263,6 +264,10 @@ fn version_text(report: &Report) -> &'static str {
         Report::V3(_) => {
             "the register dump, the cores' activity and their registers, after the mining and at reset"
         }
+        Report::V4(_) => {
+            "the register dump, the cores' activity and their registers, after the mining and at \
+             reset, and the nonce bits of each chip"
+        }
     }
 }
 
@@ -366,7 +371,161 @@ pub fn report(id: u64, received: u64, report: &Report) -> String {
             "Core registers after the hard reset",
         );
     }
+    if let Some(probe) = report.nonce_probe() {
+        probe_cards(&mut b, probe);
+    }
     page(&format!("Report {id}"), &b)
+}
+
+/// A nonce word's bits from 31 to 0, a group of 8 apart: `1` set in every valid nonce, `0` in
+/// none, `.` in some.
+fn word_bits(and: u32, or: u32) -> String {
+    let mut out = String::with_capacity(35);
+    for bit in (0..32).rev() {
+        out.push(if and >> bit & 1 == 1 {
+            '1'
+        } else if or >> bit & 1 == 0 {
+            '0'
+        } else {
+            '.'
+        });
+        if bit % 8 == 0 && bit > 0 {
+            out.push(' ');
+        }
+    }
+    out
+}
+
+/// The bits set in every valid nonce of `m` and in none of `base`'s (`+n`), and the other way
+/// round (`-n`).
+fn moved_bits(m: &Measurement, base: &Measurement) -> String {
+    let (Some(and), Some(or), Some(base_and), Some(base_or)) = (
+        m.and.as_deref(),
+        m.or.as_deref(),
+        base.and.as_deref(),
+        base.or.as_deref(),
+    ) else {
+        return "&mdash;".into();
+    };
+    let (and, or) = (v4::parse_word(and), v4::parse_word(or));
+    let (base_and, base_or) = (v4::parse_word(base_and), v4::parse_word(base_or));
+    let set = and & !base_or;
+    let cleared = base_and & !or;
+    let mut bits: Vec<String> = Vec::new();
+    for bit in (0..32).rev() {
+        if set >> bit & 1 == 1 {
+            bits.push(format!("+{bit}"));
+        }
+        if cleared >> bit & 1 == 1 {
+            bits.push(format!("&minus;{bit}"));
+        }
+    }
+    if bits.is_empty() {
+        "none".into()
+    } else {
+        bits.join(" ")
+    }
+}
+
+/// The measurement each one of `phase` is compared with: chip 0 at its own address, chip 0 at
+/// address 0, the offset enable alone.
+fn probe_base(probe: &NonceProbe, phase: Phase) -> Option<&Measurement> {
+    probe.measurements.iter().find(|m| {
+        m.phase == phase
+            && m.valid > 0
+            && match phase {
+                Phase::Chip => m.chip == 0,
+                Phase::Address => m.address == 0,
+                Phase::Offset => m.offset.as_deref() == Some("80000000"),
+            }
+    })
+}
+
+/// The nonce probe: its job, and each measurement's bits.
+fn probe_cards(b: &mut String, p: &NonceProbe) {
+    let _ = write!(
+        b,
+        "<div class='card'><h3>Nonce bits of each chip</h3><p class='muted'>One chip at a time \
+         mined a fixed job at difficulty 1, the others quiet: each chip at its own address, then chip 1 \
+         moved to other addresses, then at address 0x00 with other nonce offsets. W is a nonce's four \
+         bytes in the order they came, read most significant first; its core number is W bits 31:25.</p>\
+         <table class='kv'><tr><th>Status</th><td>{}</td></tr>\
+         <tr><th>Frequency</th><td>{} MHz</td></tr>\
+         <tr><th>A measurement</th><td>{} valid nonces or {:.1} s</td></tr>",
+        esc(&p.status),
+        p.frequency,
+        p.enough,
+        p.window as f64 / 1000.0,
+    );
+    if let Some(job) = &p.job {
+        let _ = write!(
+            b,
+            "<tr><th>Job</th><td class='mono'>version {} mask {} ntime {} (+1 a job) nbits {}</td></tr>\
+             <tr><th>Previous block</th><td class='mono'>{}</td></tr>\
+             <tr><th>Merkle root</th><td class='mono'>{}</td></tr>",
+            esc(&job.version),
+            esc(&job.version_mask),
+            esc(&job.ntime),
+            esc(&job.nbits),
+            esc(&job.prev_hash),
+            esc(&job.merkle_root),
+        );
+    }
+    b.push_str("</table></div>");
+    let _ = write!(
+        b,
+        "<div class='card'><h3>Measurements</h3><p class='legend muted'><span>W bits: 1 in every valid \
+         nonce, 0 in none, . in some</span><span>Against: the bits set in every valid nonce and in none \
+         of chip 1 at its own address, at address 0x00, or with the offset enable alone (&minus; the \
+         other way round)</span></p><table><tr><th>#</th><th>Phase</th><th>Chip</th><th>Address</th>\
+         <th>Offset</th><th>Moved</th><th>Valid</th><th>Invalid</th><th>Other jobs</th><th>Time</th>\
+         <th>W bits 31 &rarr; 0</th><th>Against</th><th>W[31:17] values</th></tr>"
+    );
+    for (i, m) in p.measurements.iter().enumerate() {
+        let phase = match m.phase {
+            Phase::Chip => "chip",
+            Phase::Address => "address",
+            Phase::Offset => "offset",
+        };
+        let moved = match m.taken {
+            Some(true) => "yes",
+            Some(false) => "<span class='bad'>no</span>",
+            None => "&mdash;",
+        };
+        let bits = match (m.and.as_deref(), m.or.as_deref()) {
+            (Some(and), Some(or)) => word_bits(v4::parse_word(and), v4::parse_word(or)),
+            _ => "&mdash;".into(),
+        };
+        let against = match probe_base(p, m.phase) {
+            Some(base) if !core::ptr::eq(base, m) => moved_bits(m, base),
+            _ => "&mdash;".into(),
+        };
+        let _ = write!(
+            b,
+            "<tr><td>{}</td><td>{phase}</td><td>{}</td><td class='mono'>0x{:02x}</td><td class='mono'>{}</td>\
+             <td>{moved}</td><td>{}</td><td>{}</td><td>{}</td><td>{:.1} s</td><td class='v'>{bits}</td>\
+             <td class='mono'>{against}</td><td>{}</td></tr>",
+            i + 1,
+            u16::from(m.chip) + 1,
+            m.address,
+            m.offset.as_deref().map_or("&mdash;".into(), esc),
+            m.valid,
+            m.invalid,
+            m.other_jobs,
+            m.duration as f64 / 1000.0,
+            m.values().len(),
+        );
+    }
+    b.push_str("</table></div><div class='card'><details><summary>The first responses of each measurement</summary><table>");
+    for (i, m) in p.measurements.iter().enumerate() {
+        let _ = write!(
+            b,
+            "<tr><td>{}</td><td class='v' style='white-space:normal;word-break:break-all'>{}</td></tr>",
+            i + 1,
+            spaced(&m.rx)
+        );
+    }
+    b.push_str("</table></details></div>");
 }
 
 /// Hashes behind a count of a hash counter, or a nonce at difficulty 1.
@@ -691,6 +850,63 @@ mod tests {
         assert!(html.contains("HASH_CLOCK_COUNTER"));
         assert!(html.contains("@0x00 r0x40 00004800"));
         assert!(html.contains("1 read(s) of one core"));
+    }
+
+    #[test]
+    fn a_version_4_report_shows_the_nonce_bits() {
+        let mut v: serde_json::Value =
+            serde_json::from_str(&crate::v2::tests::sample_v2()).unwrap();
+        v["version"] = 4.into();
+        v["coresReset"] = serde_json::Value::Null;
+        v["nonceProbe"] = crate::v4::tests::sample_probe();
+        let report = Report::parse(v.to_string().as_bytes()).unwrap();
+        let html = report_page(&report);
+        assert!(html.contains("Nonce bits of each chip"));
+        assert!(html.contains("2000 valid nonces or 5.0 s"));
+        // chip 1 at its own address: bit 25 in every nonce, bits 24 and 23 in none
+        assert!(
+            html.contains("<td class='v'>......10 0....... ........ ........</td>"),
+            "{html}"
+        );
+        // no measurement at address 0x00 here: the one at 0x10 is compared with nothing
+        assert!(
+            html.contains("<td class='mono'>0x10</td><td class='mono'>00000000</td><td>yes</td>")
+        );
+        assert!(html.contains("<span class='bad'>no</span>"));
+        // the offset enable alone is not measured either
+        assert!(html.contains("80000100"));
+    }
+
+    #[test]
+    fn moved_bits_name_the_bits_an_address_sets() {
+        let m = |and: &str, or: &str| Measurement {
+            phase: Phase::Address,
+            chip: 0,
+            address: 0,
+            offset: None,
+            taken: Some(true),
+            valid: 1,
+            invalid: 0,
+            other_jobs: 0,
+            duration: 0,
+            jobs: 1,
+            job_ids: vec![],
+            and: Some(and.into()),
+            or: Some(or.into()),
+            set: None,
+            rx: String::new(),
+        };
+        let base = m("00000000", "fe7fffff");
+        assert_eq!(moved_bits(&m("01000000", "ff7fffff"), &base), "+24");
+        assert_eq!(moved_bits(&base, &base), "none");
+        assert_eq!(
+            moved_bits(&m("00000000", "fe5fffff"), &m("00200000", "fe7fffff")),
+            "&minus;21"
+        );
+        assert_eq!(
+            word_bits(0x8000_0001, 0xC000_0001),
+            "1.000000 00000000 00000000 00000001"
+        );
     }
 
     fn report_page(report: &Report) -> String {

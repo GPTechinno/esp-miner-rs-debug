@@ -16,7 +16,14 @@ not, with the chips' hash counters read before and after and the first bytes the
 `cores`, the core registers read through `CORE_REGISTER_CONTROL` (`0x3C`), on all the cores at
 once and then a few on each core, each read followed by a read of `CORE_RESPONSE` (`0x40`). A
 report's page shows each chip's rate by its nonces and by its counters, its nonces by core number,
-and every core register read with the frames answered. **Version 3** adds `coresReset`: the same reads on all the cores right after the hard reset, before the init writes any core register (`null` when they could not be read).
+and every core register read with the frames answered. **Version 3** adds `coresReset`: the same reads on all the cores right after the hard reset, before the init writes any core register (`null` when they could not be read). **Version 4** adds
+`nonceProbe` (`null` when the chain did not come up): which bits of a nonce name the chip that
+found it. One chip at a time mines a fixed job at difficulty 1, the others quiet: each chip at its
+own address, then the first chip moved to the addresses 0x00, 0x01, 0x02, 0x04 … 0x80, then, on
+the BM1368, BM1370 and BM1372/BM1373, at address 0x00 with its nonce offset register (`0x0C`) at
+`0x80000000` and that with each of bits 0 to 15. Each measurement keeps, over its valid nonces,
+the bits always set, the bits ever set, the values bits 31:17 took (a 4 KiB bitmap in base64) and
+the first 16 responses; the page shows each one's bits and those an address or an offset set.
 
 ## Anonymity
 

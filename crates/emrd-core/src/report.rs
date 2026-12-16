@@ -1,18 +1,21 @@
 //! A report: an envelope that names its version, `{"version": 1, …}`, and the sections that
 //! version holds. Version 1 holds `registers`, the ASIC register dump; version 2 adds `activity`
 //! and `cores` next to it (`null` when the chain did not come up); version 3 adds `coresReset`, the
-//! core registers read right after the hard reset (`null` when they could not be read). A version this server does not
-//! know is refused, and so is a key that its version does not name, at every level.
+//! core registers read right after the hard reset (`null` when they could not be read); version 4
+//! adds `nonceProbe`, which bits of a nonce name the chip that found it (`null` when the chain did
+//! not come up). A version this server does not know is refused, and so is a key that its version
+//! does not name, at every level.
 
 use serde::{Deserialize, Serialize};
 
 use crate::registers::RegisterDump;
 use crate::v2::{Activity, CoreScan};
+use crate::v4::NonceProbe;
 
 /// The largest body taken.
 pub const MAX_BODY: usize = 1 << 20;
 /// The versions this server takes.
-pub const VERSIONS: [u32; 3] = [1, 2, 3];
+pub const VERSIONS: [u32; 4] = [1, 2, 3, 4];
 
 /// A report of version 1: the ASIC register dump.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -49,12 +52,28 @@ pub struct V3 {
     pub cores_reset: Option<CoreScan>,
 }
 
+/// A report of version 4: version 3's sections and the nonce probe.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct V4 {
+    /// 4.
+    pub version: u32,
+    pub registers: RegisterDump,
+    pub activity: Option<Activity>,
+    pub cores: Option<CoreScan>,
+    #[serde(rename = "coresReset")]
+    pub cores_reset: Option<CoreScan>,
+    #[serde(rename = "nonceProbe")]
+    pub nonce_probe: Option<NonceProbe>,
+}
+
 /// A report, by its version.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Report {
     V1(Box<V1>),
     V2(Box<V2>),
     V3(Box<V3>),
+    V4(Box<V4>),
 }
 
 /// What tells a report's version, before its version's fields are read.
@@ -125,6 +144,24 @@ impl Report {
                 }
                 Ok(Report::V3(Box::new(report)))
             }
+            Some(4) => {
+                let mut report: V4 = serde_json::from_slice(body)
+                    .map_err(|e| format!("not a version 4 report: {e}"))?;
+                report.registers.check()?;
+                if let Some(activity) = report.activity.as_mut() {
+                    activity.check()?;
+                }
+                for cores in [report.cores.as_mut(), report.cores_reset.as_mut()]
+                    .into_iter()
+                    .flatten()
+                {
+                    cores.check()?;
+                }
+                if let Some(probe) = report.nonce_probe.as_mut() {
+                    probe.check()?;
+                }
+                Ok(Report::V4(Box::new(report)))
+            }
             Some(v) => Err(format!(
                 "version {v} is not known here: this server takes version {}",
                 VERSIONS.map(|v| v.to_string()).join(", ")
@@ -137,6 +174,7 @@ impl Report {
             Report::V1(r) => r.version,
             Report::V2(r) => r.version,
             Report::V3(r) => r.version,
+            Report::V4(r) => r.version,
         }
     }
 
@@ -146,6 +184,7 @@ impl Report {
             Report::V1(r) => &r.registers,
             Report::V2(r) => &r.registers,
             Report::V3(r) => &r.registers,
+            Report::V4(r) => &r.registers,
         }
     }
 
@@ -155,6 +194,7 @@ impl Report {
             Report::V1(_) => None,
             Report::V2(r) => r.activity.as_ref(),
             Report::V3(r) => r.activity.as_ref(),
+            Report::V4(r) => r.activity.as_ref(),
         }
     }
 
@@ -164,6 +204,7 @@ impl Report {
             Report::V1(_) => None,
             Report::V2(r) => r.cores.as_ref(),
             Report::V3(r) => r.cores.as_ref(),
+            Report::V4(r) => r.cores.as_ref(),
         }
     }
 
@@ -172,6 +213,15 @@ impl Report {
         match self {
             Report::V1(_) | Report::V2(_) => None,
             Report::V3(r) => r.cores_reset.as_ref(),
+            Report::V4(r) => r.cores_reset.as_ref(),
+        }
+    }
+
+    /// The nonce probe, from version 4.
+    pub fn nonce_probe(&self) -> Option<&NonceProbe> {
+        match self {
+            Report::V4(r) => r.nonce_probe.as_ref(),
+            _ => None,
         }
     }
 
@@ -181,6 +231,7 @@ impl Report {
             Report::V1(r) => serde_json::to_string(r),
             Report::V2(r) => serde_json::to_string(r),
             Report::V3(r) => serde_json::to_string(r),
+            Report::V4(r) => serde_json::to_string(r),
         }
         .expect("a report serializes")
     }
@@ -315,11 +366,42 @@ mod tests {
         assert!(Report::parse(body.as_bytes()).is_err());
     }
 
+    /// [`sample_v3`] as a version 4 report, with the nonce probe or `null`.
+    fn sample_v4(probe: bool) -> String {
+        let mut v: serde_json::Value = serde_json::from_str(&sample_v3(true)).unwrap();
+        v["version"] = 4.into();
+        v["nonceProbe"] = if probe {
+            crate::v4::tests::sample_probe()
+        } else {
+            serde_json::Value::Null
+        };
+        v.to_string()
+    }
+
+    #[test]
+    fn a_version_4_report_holds_the_nonce_probe() {
+        let report = Report::parse(sample_v4(true).as_bytes()).unwrap();
+        assert_eq!(report.version(), 4);
+        assert_eq!(report.nonce_probe().unwrap().measurements.len(), 4);
+        assert_eq!(report.cores_reset().unwrap().reads.len(), 2);
+        assert_eq!(Report::parse(report.to_json().as_bytes()).unwrap(), report);
+        assert!(report.to_json().contains("\"versionMask\":\"1fffe000\""));
+        let report = Report::parse(sample_v4(false).as_bytes()).unwrap();
+        assert!(report.nonce_probe().is_none());
+        assert_eq!(report.summary(1, 0).version, 4);
+        // checked as the probe is
+        let body = sample_v4(true).replacen("\"topBits\":15", "\"topBits\":14", 1);
+        assert!(Report::parse(body.as_bytes()).is_err());
+        // version 3 has no such section
+        let body = sample_v4(true).replacen("\"version\":4", "\"version\":3", 1);
+        assert!(Report::parse(body.as_bytes()).is_err());
+    }
+
     #[test]
     fn an_unknown_version_is_refused() {
-        let body = sample().replacen("{\"version\":1,", "{\"version\":4,", 1);
+        let body = sample().replacen("{\"version\":1,", "{\"version\":5,", 1);
         let e = Report::parse(body.as_bytes()).unwrap_err();
-        assert!(e.contains("version 4 is not known"), "{e}");
+        assert!(e.contains("version 5 is not known"), "{e}");
         let body = sample().replacen("{\"version\":1,", "{\"version\":0,", 1);
         assert!(Report::parse(body.as_bytes()).is_err());
     }
